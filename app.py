@@ -1,132 +1,286 @@
 
 import os
+import time
 import threading
-from flask import Flask, Response, request, abort, stream_with_context
+import uuid
+import hmac
+
+from flask import Flask, Response, request, abort
 
 app = Flask(__name__)
 
 CAMERA_TOKEN = os.environ.get("CAMERA_TOKEN", "")
-MAX_FRAME_SIZE = 500_000
+
+# ==========================================
+# LIVE STREAM VARIABLES
+# ==========================================
 
 latest_frame = None
-frame_number = 0
 frame_condition = threading.Condition()
 
+# ==========================================
+# DIGITAL CAMERA VARIABLES
+# ==========================================
+
+latest_photo = None
+photo_id = None
+photo_timestamp = None
+photo_count = 0
+
+photo_lock = threading.Lock()
+
+# ==========================================
+# AUTHENTICATION
+# ==========================================
+
+def check_token():
+
+    if not CAMERA_TOKEN:
+        abort(503, "Server camera token is not configured")
+
+    supplied_token = request.headers.get("X-Camera-Token", "")
+
+    if not hmac.compare_digest(
+        supplied_token.encode(),
+        CAMERA_TOKEN.encode()
+    ):
+        abort(401)
+
+# ==========================================
+# HOME PAGE
+# ==========================================
 
 @app.get("/")
 def home():
     return """
-<!doctype html>
-<html>
-<head>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ESP32-CAM Cloud Stream</title>
-  <style>
-    body {
-      background: #151923;
-      color: white;
-      font-family: Arial, sans-serif;
-      text-align: center;
-      padding: 20px;
-    }
-    img {
-      width: 100%;
-      max-width: 800px;
-      height: auto;
-      border-radius: 12px;
-    }
-    .status { color: #63d8ff; }
-  </style>
-</head>
-<body>
-  <h2>ESP32-CAM Cloud Stream</h2>
-  <p class="status">VGA 640 × 480 · Latest-frame stream</p>
-  <img src="/stream" alt="Waiting for camera frames">
-  <p>Keep the camera connected to its hotspot.</p>
-</body>
-</html>
-"""
+    <!doctype html>
+    <html>
+    <head>
+      <meta name="viewport"
+            content="width=device-width, initial-scale=1">
 
+      <title>ESP32 Cloud Camera</title>
+
+      <style>
+        body {
+            background:#151923;
+            color:white;
+            text-align:center;
+            font-family:Arial;
+            padding:20px;
+        }
+
+        img {
+            width:100%;
+            max-width:800px;
+            border-radius:12px;
+        }
+      </style>
+    </head>
+
+    <body>
+      <h2>ESP32-CAM Cloud Stream</h2>
+      <p>Live camera feed</p>
+
+      <img src="/stream" alt="Waiting for camera">
+
+      <hr>
+
+      <h2>ROS CAM</h2>
+      <p>Cloud Connected Digital Camera</p>
+      <p>Digital camera service is available.</p>
+
+    </body>
+    </html>
+    """
+
+# ==========================================
+# SERVER HEALTH
+# ==========================================
 
 @app.get("/health")
 def health():
-    with frame_condition:
-        return {
-            "status": "ok",
-            "has_frame": latest_frame is not None,
-            "frame_number": frame_number
-        }
+    return {"status": "ok"}
 
+# ==========================================
+# LIVE STREAM UPLOAD
+# ==========================================
 
 @app.post("/upload")
 def upload():
-    global latest_frame, frame_number
 
-    if not CAMERA_TOKEN:
-        abort(503, "CAMERA_TOKEN is not configured")
+    global latest_frame
 
-    if request.headers.get("X-Camera-Token") != CAMERA_TOKEN:
-        abort(401, "Invalid camera token")
+    check_token()
 
-    if request.mimetype != "image/jpeg":
-        abort(415, "Expected image/jpeg")
+    if not request.mimetype or not request.mimetype.startswith("image/"):
+        abort(415, "Expected an image")
 
-    data = request.get_data(cache=False)
+    data = request.stream.read(500_001)
 
-    if not data or len(data) > MAX_FRAME_SIZE:
-        abort(413, "Invalid frame size")
+    if not data or len(data) > 500_000:
+        abort(413, "Invalid image size")
 
     with frame_condition:
         latest_frame = data
-        frame_number += 1
         frame_condition.notify_all()
 
-        current_number = frame_number
+    return {
+        "received": True,
+        "bytes": len(data)
+    }
 
-    return {"received": True, "frame": current_number}, 200
-
+# ==========================================
+# LIVE STREAM GENERATOR
+# ==========================================
 
 def generate_stream():
-    last_number = 0
+
+    last_frame = None
 
     while True:
+
         with frame_condition:
-            changed = frame_condition.wait_for(
-                lambda: frame_number != last_number,
-                timeout=15
+
+            updated = frame_condition.wait_for(
+                lambda: latest_frame is not None
+                and latest_frame is not last_frame,
+                timeout=10
             )
 
-            if not changed:
-                # Let the browser connection remain open while
-                # waiting for the next camera frame.
+            if not updated:
                 continue
 
-            data = latest_frame
-            last_number = frame_number
+            frame = latest_frame
 
-        if data is None:
+        if frame is None:
             continue
+
+        last_frame = frame
 
         yield (
             b"--frame\r\n"
             b"Content-Type: image/jpeg\r\n"
-            b"Content-Length: " + str(len(data)).encode() +
-            b"\r\n"
-            b"Cache-Control: no-store\r\n\r\n"
-            + data + b"\r\n"
+            b"Content-Length: "
+            + str(len(frame)).encode()
+            + b"\r\n\r\n"
+            + frame
+            + b"\r\n"
         )
 
+# ==========================================
+# LIVE STREAM ENDPOINT
+# ==========================================
 
 @app.get("/stream")
 def stream():
-    response = Response(
-        stream_with_context(generate_stream()),
-        content_type="multipart/x-mixed-replace; boundary=frame"
+
+    return Response(
+        generate_stream(),
+        content_type=(
+            "multipart/x-mixed-replace; boundary=frame"
+        ),
+        headers={
+            "Cache-Control": "no-store"
+        }
     )
-    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
-    response.headers["X-Accel-Buffering"] = "no"
-    return response
 
+# ==========================================
+# DIGITAL CAMERA PHOTO UPLOAD
+# ==========================================
 
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+@app.post("/capture")
+def capture():
+
+    global latest_photo
+    global photo_id
+    global photo_timestamp
+    global photo_count
+
+    check_token()
+
+    if request.mimetype != "image/jpeg":
+        abort(415, "Expected JPEG image")
+
+    data = request.stream.read(2_000_001)
+
+    if not data or len(data) > 2_000_000:
+        abort(413, "Invalid photo size")
+
+    # Basic JPEG signature check
+    if not data.startswith(b"\xff\xd8"):
+        abort(400, "Invalid JPEG")
+
+    with photo_lock:
+
+        latest_photo = data
+        photo_id = uuid.uuid4().hex
+        photo_timestamp = time.time()
+        photo_count += 1
+
+        result = {
+            "received": True,
+            "photo_id": photo_id,
+            "photo_count": photo_count,
+            "bytes": len(data),
+            "timestamp": photo_timestamp
+        }
+
+    print(
+        f"Photo received: {result['photo_id']} "
+        f"({len(data)} bytes)",
+        flush=True
+    )
+
+    return result
+
+# ==========================================
+# DOWNLOAD LATEST PHOTOGRAPH
+# ==========================================
+
+@app.get("/latest")
+def latest():
+
+    check_token()
+
+    with photo_lock:
+
+        if latest_photo is None:
+            abort(404, "No photograph available")
+
+        photo = latest_photo
+        current_id = photo_id
+
+    return Response(
+        photo,
+        mimetype="image/jpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Photo-ID": current_id
+        }
+    )
+
+# ==========================================
+# PHOTOGRAPH INFORMATION
+# ==========================================
+
+@app.get("/photo_info")
+def photo_info():
+
+    check_token()
+
+    with photo_lock:
+
+        if latest_photo is None:
+            return {
+                "available": False,
+                "photo_count": 0
+            }
+
+        return {
+            "available": True,
+            "photo_id": photo_id,
+            "photo_count": photo_count,
+            "timestamp": photo_timestamp,
+            "bytes": len(latest_photo)
+        }
