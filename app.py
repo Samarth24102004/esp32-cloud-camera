@@ -30,7 +30,18 @@ photo_count = 0
 photo_lock = threading.Lock()
 
 # ==========================================
-# AUTHENTICATION
+# REMOTE SHUTTER VARIABLES
+# ==========================================
+
+capture_request_id = None
+capture_requested_at = 0
+
+command_lock = threading.Lock()
+
+COMMAND_TIMEOUT = 120
+
+# ==========================================
+# TOKEN AUTHENTICATION
 # ==========================================
 
 def check_token():
@@ -38,7 +49,9 @@ def check_token():
     if not CAMERA_TOKEN:
         abort(503, "Server camera token is not configured")
 
-    supplied_token = request.headers.get("X-Camera-Token", "")
+    supplied_token = request.headers.get(
+        "X-Camera-Token", ""
+    )
 
     if not hmac.compare_digest(
         supplied_token.encode(),
@@ -52,45 +65,85 @@ def check_token():
 
 @app.get("/")
 def home():
+
     return """
     <!doctype html>
     <html>
     <head>
+
       <meta name="viewport"
             content="width=device-width, initial-scale=1">
 
-      <title>ESP32 Cloud Camera</title>
+      <title>ROS CAM - Cloud Camera</title>
 
       <style>
+
         body {
-            background:#151923;
-            color:white;
-            text-align:center;
-            font-family:Arial;
-            padding:20px;
+            background: #151923;
+            color: white;
+            text-align: center;
+            font-family: Arial;
+            padding: 20px;
         }
 
         img {
-            width:100%;
-            max-width:800px;
-            border-radius:12px;
+            width: 100%;
+            max-width: 800px;
+            border-radius: 12px;
         }
+
+        .card {
+            background: #202633;
+            padding: 20px;
+            margin: 20px auto;
+            max-width: 800px;
+            border-radius: 12px;
+        }
+
+        .online {
+            color: #00ff88;
+        }
+
       </style>
+
     </head>
 
     <body>
-      <h2>ESP32-CAM Cloud Stream</h2>
-      <p>Live camera feed</p>
 
-      <img src="/stream" alt="Waiting for camera">
+      <h1>ROS CAM</h1>
 
-      <hr>
-
-      <h2>ROS CAM</h2>
       <p>Cloud Connected Digital Camera</p>
-      <p>Digital camera service is available.</p>
+
+      <div class="card">
+
+        <h2>Server Status</h2>
+
+        <p class="online">SERVER ONLINE</p>
+
+      </div>
+
+      <div class="card">
+
+        <h2>ESP32-CAM Live Stream</h2>
+
+        <img src="/stream" alt="Waiting for camera">
+
+      </div>
+
+      <div class="card">
+
+        <h2>Digital Camera</h2>
+
+        <p>Remote shutter control enabled</p>
+
+        <p>Raspberry Pi + ESP32-CAM</p>
+
+        <p>Cloud photograph transfer enabled</p>
+
+      </div>
 
     </body>
+
     </html>
     """
 
@@ -100,10 +153,13 @@ def home():
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+
+    return {
+        "status": "ok"
+    }
 
 # ==========================================
-# LIVE STREAM UPLOAD
+# LIVE STREAM FRAME UPLOAD
 # ==========================================
 
 @app.post("/upload")
@@ -122,7 +178,9 @@ def upload():
         abort(413, "Invalid image size")
 
     with frame_condition:
+
         latest_frame = data
+
         frame_condition.notify_all()
 
     return {
@@ -186,7 +244,80 @@ def stream():
     )
 
 # ==========================================
-# DIGITAL CAMERA PHOTO UPLOAD
+# RASPBERRY PI REMOTE SHUTTER TRIGGER
+# ==========================================
+
+@app.post("/trigger")
+def trigger():
+
+    global capture_request_id
+    global capture_requested_at
+
+    check_token()
+
+    with command_lock:
+
+        capture_request_id = uuid.uuid4().hex
+
+        capture_requested_at = time.time()
+
+        result = {
+            "status": "success",
+            "command": "capture",
+            "request_id": capture_request_id
+        }
+
+    print(
+        f"Remote shutter triggered: "
+        f"{result['request_id']}",
+        flush=True
+    )
+
+    return result
+
+# ==========================================
+# ESP32-CAM COMMAND CHECK
+# ==========================================
+
+@app.get("/command")
+def command():
+
+    global capture_request_id
+
+    check_token()
+
+    with command_lock:
+
+        if capture_request_id is not None:
+
+            elapsed = time.time() - capture_requested_at
+
+            if elapsed < COMMAND_TIMEOUT:
+
+                return {
+                    "capture": True,
+                    "request_id": capture_request_id
+                }, 200, {
+                    "Cache-Control": "no-store"
+                }
+
+            else:
+
+                print(
+                    "Capture request expired",
+                    flush=True
+                )
+
+                capture_request_id = None
+
+        return {
+            "capture": False
+        }, 200, {
+            "Cache-Control": "no-store"
+        }
+
+# ==========================================
+# DIGITAL PHOTOGRAPH UPLOAD
 # ==========================================
 
 @app.post("/capture")
@@ -207,15 +338,18 @@ def capture():
     if not data or len(data) > 2_000_000:
         abort(413, "Invalid photo size")
 
-    # Basic JPEG signature check
+    # Basic JPEG signature validation
     if not data.startswith(b"\xff\xd8"):
         abort(400, "Invalid JPEG")
 
     with photo_lock:
 
         latest_photo = data
+
         photo_id = uuid.uuid4().hex
+
         photo_timestamp = time.time()
+
         photo_count += 1
 
         result = {
@@ -227,12 +361,53 @@ def capture():
         }
 
     print(
-        f"Photo received: {result['photo_id']} "
-        f"({len(data)} bytes)",
+        f"Photo received: {result['photo_id']}",
+        flush=True
+    )
+
+    print(
+        f"Photo size: {len(data)} bytes",
         flush=True
     )
 
     return result
+
+# ==========================================
+# CAPTURE COMMAND ACKNOWLEDGEMENT
+# ==========================================
+
+@app.post("/command_ack")
+def command_ack():
+
+    global capture_request_id
+
+    check_token()
+
+    data = request.get_json(silent=True) or {}
+
+    received_id = data.get("request_id")
+
+    with command_lock:
+
+        if (
+            capture_request_id is not None
+            and received_id == capture_request_id
+        ):
+
+            capture_request_id = None
+
+            print(
+                "Capture command acknowledged",
+                flush=True
+            )
+
+            return {
+                "acknowledged": True
+            }
+
+    return {
+        "acknowledged": False
+    }, 409
 
 # ==========================================
 # DOWNLOAD LATEST PHOTOGRAPH
@@ -246,14 +421,22 @@ def latest():
     with photo_lock:
 
         if latest_photo is None:
-            abort(404, "No photograph available")
+
+            abort(
+                404,
+                "No photograph available"
+            )
 
         photo = latest_photo
+
         current_id = photo_id
 
     return Response(
+
         photo,
+
         mimetype="image/jpeg",
+
         headers={
             "Cache-Control": "no-store",
             "X-Photo-ID": current_id
@@ -272,9 +455,12 @@ def photo_info():
     with photo_lock:
 
         if latest_photo is None:
+
             return {
                 "available": False,
                 "photo_count": 0
+            }, 200, {
+                "Cache-Control": "no-store"
             }
 
         return {
@@ -283,4 +469,20 @@ def photo_info():
             "photo_count": photo_count,
             "timestamp": photo_timestamp,
             "bytes": len(latest_photo)
+        }, 200, {
+            "Cache-Control": "no-store"
         }
+
+# ==========================================
+# LOCAL SERVER EXECUTION
+# ==========================================
+
+if __name__ == "__main__":
+
+    port = int(os.environ.get("PORT", 5000))
+
+    app.run(
+        host="0.0.0.0",
+        port=port,
+        threaded=True
+    )
